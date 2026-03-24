@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from asyncio import Task
 import logging
+import time
 
 import voluptuous as vol
 
@@ -12,7 +13,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv, selector
 from homeassistant.helpers.dispatcher import async_dispatcher_send, callback
 
-from ..const import ATTR_DEVICE, DEVICES, DOMAIN, VAMode  # noqa: TID252
+from ..const import ATTR_DEVICE, DEVICES, DOMAIN, VACA_DOMAIN, VAMode  # noqa: TID252
 from ..helpers import (  # noqa: TID252
     get_config_entry_by_entity_id,
     get_revert_settings_for_mode,
@@ -58,6 +59,8 @@ class NavigationManager:
         self.revert_view_task: Task | None = None
         self.cycle_view_task: Task | None = None
         self.revert_timeout = config.runtime_data.default.view_timeout
+        self._last_vaca_forward_path: str = ""
+        self._last_vaca_forward_ts: float = 0.0
 
     async def async_setup_once(self) -> bool:
         """Set up navigation manager services that should only be registered once."""
@@ -117,11 +120,26 @@ class NavigationManager:
             VAEvent(VAEventType.CONFIG_UPDATE),
         )
 
+        # Resolve timeout now so it can be used for both VACA payload and revert scheduling.
+        effective_timeout = (
+            self.config.runtime_data.default.view_timeout
+            if timeout is None
+            else timeout
+        )
+
         # Send navigation event to VA JS Helper
         async_dispatcher_send(
             self.hass,
             f"{DOMAIN}_{self.config.entry_id}_event",
             VAEvent(VAEventType.NAVIGATION, {"path": path}),
+        )
+
+        # For VACA devices, also forward navigation through the VACA Wyoming
+        # channel so the companion app can wake/exit screensaver and navigate.
+        self._forward_navigation_to_vaca(
+            path,
+            is_revert_action=is_revert_action,
+            revert_timeout=effective_timeout,
         )
 
         # If this was a revert action, end here
@@ -156,15 +174,66 @@ class NavigationManager:
 
         # Set revert action if required
         if revert and path != revert_path:
-            timeout = (
-                self.config.runtime_data.default.view_timeout
-                if timeout is None
-                else timeout
-            )
+            timeout = effective_timeout
             _LOGGER.debug("Adding revert to %s in %ss", revert_path, timeout)
             self.revert_view_task = self.hass.async_create_task(
                 self._display_revert_delay_task(path=revert_path, timeout=timeout)
             )
+
+    def _forward_navigation_to_vaca(
+        self,
+        path: str,
+        is_revert_action: bool = False,
+        revert_timeout: int | None = None,
+    ) -> None:
+        """Forward navigation action to VACA integration when applicable."""
+        try:
+            # Revert actions are internal VA flow; do not wake/navigate VACA.
+            if is_revert_action:
+                _LOGGER.debug(
+                    "Skipping VACA forward for revert navigation path=%s", path
+                )
+                return
+
+            mic_entity_id = self.config.runtime_data.core.mic_device or ""
+            mic_entry = get_config_entry_by_entity_id(self.hass, mic_entity_id)
+            if not mic_entry or mic_entry.domain != VACA_DOMAIN:
+                return
+
+            vaca_data = self.hass.data.get(VACA_DOMAIN, {})
+            vaca_item = vaca_data.get(mic_entry.entry_id)
+            vaca_device = getattr(vaca_item, "device", None)
+            if vaca_device is None:
+                _LOGGER.debug("VACA device unavailable for navigation forward")
+                return
+
+            now = time.monotonic()
+            if (
+                self._last_vaca_forward_path == path
+                and (now - self._last_vaca_forward_ts) < 2.0
+            ):
+                _LOGGER.debug(
+                    "Skipping duplicate VACA navigation forward path=%s dt=%.3fs",
+                    path,
+                    now - self._last_vaca_forward_ts,
+                )
+                return
+
+            # Wake first so navigation can bring the display out of screensaver.
+            vaca_device.send_custom_action("screen-wake")
+            payload: dict[str, int | str] = {"path": path}
+            if revert_timeout is not None:
+                payload["revert_timeout"] = int(revert_timeout)
+            vaca_device.send_custom_action("navigate", payload)
+            self._last_vaca_forward_path = path
+            self._last_vaca_forward_ts = now
+            _LOGGER.debug(
+                "Forwarded navigation to VACA: %s (revert_timeout=%s)",
+                path,
+                revert_timeout,
+            )
+        except Exception as ex:  # noqa: BLE001
+            _LOGGER.warning("Failed to forward navigation to VACA: %s", ex)
 
     def navigate_home(self):
         """Navigate browser to home view."""
